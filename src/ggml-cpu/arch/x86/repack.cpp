@@ -1445,6 +1445,64 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 
 #endif // defined(__AVX2__) || defined(__AVX512F__)
 
+#if defined(__AVX2__)
+
+// Q8_0 8x8: the weights are s8, so with VNNI the dot products are the u8 x s8 dpbusd of the activations offset by 128 to
+// u8, less 128 * the column sums of the weights; without VNNI maddubs would saturate on the offset activations: the sign
+// trick of mul_sum_i8_pairs_acc_int32x8
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+#define GGML_Q8_0_8X8_VNNI
+#endif
+
+// the column order of _mm256_hadd_epi32 over the halves of the columns 0-3 and 4-7: c0 c1 c4 c5 c2 c3 c6 c7; the same
+// permutation takes it back
+static inline __m256i q8_0_8x8_order() {
+    return _mm256_set_epi32(7, 6, 3, 2, 5, 4, 1, 0);
+}
+
+// int32 dot products of an activation row, its 4 chunks of 8 bytes a_stride apart, with the 8 columns of b (hadd order)
+static inline __m256i q8_0_8x8_dot(const int8_t * GGML_RESTRICT a, int a_stride, const block_q8_0x8 * GGML_RESTRICT b) {
+    __m256i acc_0123 = _mm256_setzero_si256();
+    __m256i acc_4567 = _mm256_setzero_si256();
+    for (int k = 0; k < 4; k++) {
+        // the 8 bytes of the chunk in every 64-bit lane, against the 8 bytes of every column 0-3 / 4-7
+        const __m256i a_k    = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(a + k * a_stride)));
+        const __m256i w_0123 = _mm256_loadu_si256((const __m256i *)(b->qs + k * 64));
+        const __m256i w_4567 = _mm256_loadu_si256((const __m256i *)(b->qs + k * 64 + 32));
+#if defined(GGML_Q8_0_8X8_VNNI)
+        const __m256i a_u = _mm256_xor_si256(a_k, _mm256_set1_epi8((char) 0x80));
+        acc_0123 = mul_sum_us8_pairs_acc_int32x8(acc_0123, a_u, w_0123);
+        acc_4567 = mul_sum_us8_pairs_acc_int32x8(acc_4567, a_u, w_4567);
+#else
+        acc_0123 = mul_sum_i8_pairs_acc_int32x8(acc_0123, w_0123, a_k);
+        acc_4567 = mul_sum_i8_pairs_acc_int32x8(acc_4567, w_4567, a_k);
+#endif
+    }
+    // the 2 halves of every column added
+    return _mm256_hadd_epi32(acc_0123, acc_4567);
+}
+
+#if defined(GGML_Q8_0_8X8_VNNI)
+// 128 * the sums of the 8 columns of b: the offset q8_0_8x8_dot adds (hadd order)
+static inline __m256i q8_0_8x8_offset(const block_q8_0x8 * GGML_RESTRICT b) {
+    const __m256i c128 = _mm256_set1_epi8((char) 0x80);
+    __m256i acc_0123 = _mm256_setzero_si256();
+    __m256i acc_4567 = _mm256_setzero_si256();
+    for (int k = 0; k < 4; k++) {
+        acc_0123 = mul_sum_us8_pairs_acc_int32x8(acc_0123, c128, _mm256_loadu_si256((const __m256i *)(b->qs + k * 64)));
+        acc_4567 = mul_sum_us8_pairs_acc_int32x8(acc_4567, c128, _mm256_loadu_si256((const __m256i *)(b->qs + k * 64 + 32)));
+    }
+    return _mm256_hadd_epi32(acc_0123, acc_4567);
+}
+#endif
+
+// the scales of the 8 columns of b (hadd order)
+static inline __m256 q8_0_8x8_scales(const block_q8_0x8 * GGML_RESTRICT b) {
+    return _mm256_permutevar8x32_ps(GGML_F32Cx8_LOAD(b->d), q8_0_8x8_order());
+}
+
+#endif // defined(__AVX2__)
+
 void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     {
@@ -1708,6 +1766,39 @@ void ggml_gemv_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 
     ggml_gemv_mxfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_q8_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    const int nb = n / QK8_0;
+
+    assert(nr == 1);
+    assert(n % QK8_0 == 0);
+    assert(nc % 8 == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_q8_0x8 * b_ptr = (const block_q8_0x8 *) vx + (x * nb);
+
+        __m256 acc = _mm256_setzero_ps();
+        for (int l = 0; l < nb; l++) {
+            __m256i dot = q8_0_8x8_dot(a_ptr[l].qs, 8, &b_ptr[l]);
+#if defined(GGML_Q8_0_8X8_VNNI)
+            dot = _mm256_sub_epi32(dot, q8_0_8x8_offset(&b_ptr[l]));
+#endif
+            const __m256 scale = _mm256_mul_ps(q8_0_8x8_scales(&b_ptr[l]), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d)));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), scale, acc);
+        }
+        _mm256_storeu_ps(s + x * 8, _mm256_permutevar8x32_ps(acc, q8_0_8x8_order()));
+    }
+
+    return;
+#endif
+
+    ggml_gemv_q8_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
 
 void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -3652,6 +3743,50 @@ void ggml_gemm_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif // defined(__AVX2__) || defined(__AVX512F__)
 
     ggml_gemm_mxfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q8_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    const int nb = n / QK8_0;
+
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q8_0x8 * b_ptr = (const block_q8_0x8 *) vx + (x * nb);
+
+            __m256 acc[4];
+            for (int m = 0; m < 4; m++) {
+                acc[m] = _mm256_setzero_ps();
+            }
+            for (int l = 0; l < nb; l++) {
+                const __m256 col_scales = q8_0_8x8_scales(&b_ptr[l]);
+#if defined(GGML_Q8_0_8X8_VNNI)
+                const __m256i offset = q8_0_8x8_offset(&b_ptr[l]);
+#endif
+                // the 4 rows of block_q8_0x4 interleaved by 8 bytes: row m at qs + m * 8, its chunks 32 bytes apart
+                for (int m = 0; m < 4; m++) {
+                    __m256i dot = q8_0_8x8_dot(a_ptr[l].qs + m * 8, 32, &b_ptr[l]);
+#if defined(GGML_Q8_0_8X8_VNNI)
+                    dot = _mm256_sub_epi32(dot, offset);
+#endif
+                    const __m256 scale = _mm256_mul_ps(col_scales, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m])));
+                    acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), scale, acc[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                _mm256_storeu_ps(s + (y * 4 + m) * bs + x * 8, _mm256_permutevar8x32_ps(acc[m], q8_0_8x8_order()));
+            }
+        }
+    }
+
+    return;
+#endif
+
+    ggml_gemm_q8_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
 
 void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
